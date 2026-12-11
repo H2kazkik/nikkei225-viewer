@@ -21,7 +21,7 @@ $CloudWords = 'onedrive','google drive','googledrive','dropbox','icloud','box sy
 $Patterns = [ordered]@{
   '氏名項目'      = @{ rx='氏名|患者名|フリガナ|ふりがな|お名前|被保険者名|patient\s*name'; w=3; min=1 }
   '生年月日項目'  = @{ rx='生年月日|誕生日|date\s*of\s*birth|\bDOB\b|(昭和|平成|令和)\s*\d{1,2}\s*年\s*\d{1,2}\s*月|\b[SHR]\d{1,2}[./]\d{1,2}[./]\d{1,2}\b'; w=3; min=1 }
-  '患者/診療語'   = @{ rx='患者|カルテ|診察券|病名|診断|処方|入院|外来|主治医|既往|検査結果|紹介状|症例|病棟|\bMRN\b'; w=2; min=3 }
+  '患者/診療語'   = @{ rx='患者|カルテ|診察券|病名|診断|処方|入院|外来|主治医|既往|検査結果|紹介状|症例|病棟|\bMRN\b|\bID\b'; w=2; min=3 }
   '保険/番号'     = @{ rx='保険者番号|被保険者|保険証|記号番号|マイナンバー|個人番号'; w=3; min=1 }
   '住所'          = @{ rx='〒?\s?\d{3}-\d{4}|(都|道|府|県).{1,20}(市|区|町|村).{0,20}\d'; w=2; min=2 }
   '電話番号'      = @{ rx='(?<![\d-])0\d{1,4}-\d{1,4}-\d{4}(?![\d-])'; w=1; min=1 }
@@ -66,19 +66,12 @@ function Get-ZipOfficeText([string]$path) {
   return $sb.ToString()
 }
 function Analyze-Text([string]$text) {
-  # 論文・参考文献に「患者」等の語が出るだけでは検出しない。
-  # 個人を特定する項目（氏名/生年月日/保険/住所/電話/認証）が見つかったときだけ、診療語を加点する。
-  $idScore = 0; $ctxScore = 0; $hits = @()
+  $score = 0; $hits = @()
   foreach ($k in $Patterns.Keys) {
     $p = $Patterns[$k]
     $c = $p.re.Matches($text).Count
-    if ($c -ge $p.min) {
-      if ($k -eq '患者/診療語') { $ctxScore += $p.w } else { $idScore += $p.w }
-      $hits += ("{0}x{1}" -f $k,$c)
-    }
+    if ($c -ge $p.min) { $score += $p.w; $hits += ("{0}x{1}" -f $k,$c) }
   }
-  $score = $idScore
-  if ($idScore -ge 3) { $score += $ctxScore }
   return @{ score=$score; hits=$hits }
 }
 # ---------------- 画像/PDF/動画（Windows標準OCR・オフライン） ----------------
@@ -237,7 +230,7 @@ function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
   $ext = $fi.Extension.TrimStart('.').ToLower()
   $score = 0; $reasons = New-Object System.Collections.ArrayList; $checked = '名前のみ'
   $lower = $fi.Name.ToLower()
-  foreach ($w in $NameWords) { if ($lower.Contains($w.ToLower())) { if ($ext -eq 'pdf') { $score += 1 } else { $score += 2 }; [void]$reasons.Add("ファイル名に「$w」"); break } }
+  foreach ($w in $NameWords) { if ($lower.Contains($w.ToLower())) { $score += 2; [void]$reasons.Add("ファイル名に「$w」"); break } }
   $full = $fi.FullName.ToLower()
   foreach ($w in $CloudWords) { if ($full.Contains($w)) { [void]$reasons.Add('クラウド同期フォルダ内'); break } }
   if ($RiskyExt.ContainsKey($ext)) {
@@ -293,7 +286,7 @@ function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
     }
   }
   # 検査できなかったファイルを黙って見逃さない（動画/PDF/OCR失敗など）
-  if ($score -le 0 -and ($checked -like '動画:*' -or $checked -in 'OCR失敗','読取不可','大きすぎ(OCR省略)') -or ($score -le 0 -and $ocr -and ($VideoExt -contains $ext) -and $checked -notlike 'OCR検査*')) {
+  if ($score -le 0 -and ($checked -like '動画:*' -or $checked -in 'OCR失敗','読取不可','大きすぎ(OCR省略)') -or ($score -le 0 -and $ocr -and ($ext -eq 'pdf' -or $VideoExt -contains $ext) -and $checked -notlike 'OCR検査*')) {
     $score = 1; [void]$reasons.Add('内容を検査できていません(手作業で確認)')
   }
   if ($score -le 0) { return $null }
@@ -333,16 +326,9 @@ $chkDeep.Location = '10,128'; $chkDeep.AutoSize = $true
 $form.Controls.Add($chkDeep)
 
 $chkOcr = New-Object System.Windows.Forms.CheckBox
-$chkOcr.Text = 'OCRで画像・PDF・動画の文字も読む（遅い）'; $chkOcr.Checked = $true
+$chkOcr.Text = '画像・PDF・動画の文字をOCRで読む（かなり遅い／Windows標準OCR・通信なし）'; $chkOcr.Checked = $true
 $chkOcr.Location = '420,128'; $chkOcr.AutoSize = $true
 $form.Controls.Add($chkOcr)
-
-$chkLow = New-Object System.Windows.Forms.CheckBox
-$chkLow.Text = '危険度「低」も表示する'; $chkLow.Checked = $false
-$chkLow.Location = '760,128'; $chkLow.AutoSize = $true
-$form.Controls.Add($chkLow)
-function Apply-Filter { if ($chkLow.Checked) { $table.DefaultView.RowFilter = '' } else { $table.DefaultView.RowFilter = "[危険度] <> '低'" } }
-$chkLow.Add_CheckedChanged({ Apply-Filter })
 
 $btnScan = New-Btn '② 検査開始' 10 154 150 34
 $btnStop = New-Btn '中止' 170 154 80 34; $btnStop.Enabled = $false
@@ -478,7 +464,7 @@ $btnStop.Add_Click({ $script:cancel = $true })
 
 $btnScan.Add_Click({
   if ($list.Items.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('先に調べるフォルダを追加してください。'); return }
-  $table.Clear(); $script:cancel = $false; Apply-Filter
+  $table.Clear(); $script:cancel = $false
   $script:A.mode = 'run'; $script:A.x = 20; $script:A.text = ''
   $btnScan.Enabled = $false; $btnStop.Enabled = $true
   $deep = $chkDeep.Checked

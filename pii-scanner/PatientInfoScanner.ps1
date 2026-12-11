@@ -393,7 +393,7 @@ $btnScan.Add_Click({
     }
     if ($ocr -and -not (Find-Ffmpeg)) { $status.Text = '※動画の検査にはffmpeg.exeをこのフォルダに置く必要があります（なければ動画は未検査）' }
   }
-  $nFiles = 0; $nHit = 0
+  $nFiles = 0; $nHit = 0; $nDirs = 0; $nErr = 0
   $stack = New-Object System.Collections.Generic.Stack[string]
   foreach ($r in $list.Items) { $stack.Push([string]$r) }
   while ($stack.Count -gt 0 -and -not $script:cancel) {
@@ -401,11 +401,19 @@ $btnScan.Add_Click({
     $dl = ($dir.TrimEnd('\') + '\').ToLower()
     $skip = $false; foreach ($s in $SkipDirs) { if ($dl.Contains($s)) { $skip = $true; break } }
     if ($skip) { continue }
+    $nDirs++
+    # サブフォルダを積む（失敗しても配下ファイルの検査は続ける）
     try {
       foreach ($sd in [System.IO.Directory]::EnumerateDirectories($dir)) {
-        $a = [System.IO.File]::GetAttributes($sd)
-        if (($a -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -or ($a -band 0x400000) -ne 0) { $stack.Push($sd) }
+        try {
+          $ai = [int][System.IO.File]::GetAttributes($sd)
+          $isReparse = (($ai -band 0x400) -ne 0)
+          $isCloud   = (($ai -band 0x400000) -ne 0) -or (($ai -band 0x40000) -ne 0) -or ($sd.ToLower().Contains('onedrive'))
+          if (-not $isReparse -or $isCloud) { $stack.Push($sd) }
+        } catch { $stack.Push($sd) }
       }
+    } catch { $nErr++ }
+    try {
       foreach ($f in [System.IO.Directory]::EnumerateFiles($dir)) {
         if ($script:cancel) { break }
         $nFiles++
@@ -415,16 +423,16 @@ $btnScan.Add_Click({
           [void]$table.Rows.Add($res.Level,$res.Score,$res.Name,$res.Dir,$res.Modified,$res.SizeKB,$res.Reasons,$res.Checked)
         }
         if ($nFiles % 25 -eq 0) {
-          $status.Text = "検査中… $nFiles 件確認 / 要確認 $nHit 件  ($dir)"
+          $status.Text = "検査中… フォルダ $nDirs 個 / ファイル $nFiles 件 / 要確認 $nHit 件  ($dir)"
           [System.Windows.Forms.Application]::DoEvents()
         }
       }
-    } catch { }
+    } catch { $nErr++ }
     [System.Windows.Forms.Application]::DoEvents()
   }
   $table.DefaultView.Sort = 'スコア DESC'
   $msg = if ($script:cancel) { '中止' } else { '完了' }
-  $status.Text = "$msg：$nFiles 件確認 / 要確認 $nHit 件"
+  $status.Text = "$msg：フォルダ $nDirs 個 / ファイル $nFiles 件確認 / 要確認 $nHit 件 / 読めなかったフォルダ $nErr 個"
   $btnScan.Enabled = $true; $btnStop.Enabled = $false
 })
 

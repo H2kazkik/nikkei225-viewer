@@ -339,12 +339,95 @@ $status = New-Object System.Windows.Forms.Label
 $status.Location = '600,162'; $status.Size = '480,22'; $status.Text = '待機中'
 $form.Controls.Add($status)
 
+
+# ---------------- 働くキャラクター（進捗アニメ） ----------------
+$script:A = @{ mode='idle'; t=0; x=40.0; text='' }
+$animPanel = New-Object System.Windows.Forms.Panel
+$animPanel.Location = '10,194'; $animPanel.Size = '1065,72'; $animPanel.Anchor = 'Top,Left,Right'
+$animPanel.BackColor = [System.Drawing.Color]::FromArgb(250,246,240)
+$animPanel.BorderStyle = 'FixedSingle'
+[System.Windows.Forms.Panel].GetProperty('DoubleBuffered',[Reflection.BindingFlags]'NonPublic,Instance').SetValue($animPanel,$true,$null)
+$form.Controls.Add($animPanel)
+$fBubble = New-Object System.Drawing.Font('Meiryo UI',9)
+$fStat   = New-Object System.Drawing.Font('Meiryo UI',9,[System.Drawing.FontStyle]::Bold)
+$bBody   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(217,119,87))
+$bWhite  = [System.Drawing.Brushes]::White
+$bBlack  = [System.Drawing.Brushes]::Black
+$bGray   = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(200,196,190))
+$bGreen  = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(60,160,90))
+$pLeg    = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(170,90,65),3); $pLeg.StartCap='Round'; $pLeg.EndCap='Round'
+$pLens   = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(70,70,70),3)
+$pTrack  = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(190,185,178),2)
+$pBub    = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(180,170,160),1)
+$phrases = 'ふむふむ…','これは大丈夫','怪しいファイルは…','ちゃんと見てるよ','サブフォルダも見るよ','OCRで読んでます','ひとつずつ確認中'
+
+$animPanel.Add_Paint({
+  param($sender,$e)
+  $g = $e.Graphics; $g.SmoothingMode = 'AntiAlias'
+  $A = $script:A; $t = $A.t; $w = $sender.Width; $h = $sender.Height
+  $mode = $A.mode; $base = $h - 14
+  # トラック：ファイル(灰)→確認済み(緑のチェック)
+  $g.DrawLine($pTrack,4,$base+2,$w-4,$base+2)
+  for ($q = 40; $q -lt $w-20; $q += 48) {
+    if ($mode -eq 'done' -or $q -lt $A.x - 10) { $g.DrawString([string][char]0x2713,$fStat,$bGreen,$q-6,$base-14) }
+    else { $g.FillRectangle($bGray,$q,$base-11,10,13) }
+  }
+  # キャラクター
+  $x = [single]$A.x
+  $bob = 0; $jump = 0
+  if ($mode -eq 'run') { $bob = [Math]::Sin($t*0.6)*2 } elseif ($mode -eq 'done') { $jump = [Math]::Abs([Math]::Sin($t*0.35))*14 } else { $bob = [Math]::Sin($t*0.12)*1 }
+  $by = $base - 32 + $bob - $jump
+  # 足
+  $sw = 0; if ($mode -eq 'run') { $sw = [Math]::Sin($t*0.9)*5 }
+  $g.DrawLine($pLeg,$x+10,$by+28,$x+10+$sw,$base+1-$jump)
+  $g.DrawLine($pLeg,$x+24,$by+28,$x+24-$sw,$base+1-$jump)
+  # 体（耳つき）
+  $g.FillEllipse($bBody,$x+3,$by-4,9,10); $g.FillEllipse($bBody,$x+22,$by-4,9,10)
+  $g.FillEllipse($bBody,$x,$by,34,30)
+  # 目
+  if ($mode -eq 'idle') {
+    $g.DrawLine($pLeg,$x+7,$by+12,$x+13,$by+12); $g.DrawLine($pLeg,$x+21,$by+12,$x+27,$by+12)
+  } elseif ($mode -eq 'done') {
+    $g.DrawArc($pLens,$x+6,$by+9,8,7,200,140); $g.DrawArc($pLens,$x+20,$by+9,8,7,200,140)
+  } elseif (($t % 55) -lt 3) {
+    $g.DrawLine($pLeg,$x+7,$by+12,$x+13,$by+12); $g.DrawLine($pLeg,$x+21,$by+12,$x+27,$by+12)
+  } else {
+    $g.FillEllipse($bWhite,$x+6,$by+8,9,10); $g.FillEllipse($bWhite,$x+20,$by+8,9,10)
+    $g.FillEllipse($bBlack,$x+10,$by+11,4,5); $g.FillEllipse($bBlack,$x+24,$by+11,4,5)
+  }
+  # 虫めがね
+  $sx = $x + 36; $sy = $by + 8 + [Math]::Sin($t*0.4)*3
+  if ($mode -eq 'idle') { $sy = $by + 16 }
+  $g.DrawLine($pLeg,$x+30,$by+20,$sx,$sy+8)
+  $g.FillEllipse($bWhite,$sx-2,$sy-10,18,18); $g.DrawEllipse($pLens,$sx-2,$sy-10,18,18)
+  $g.DrawLine($pLens,$sx+12,$sy+6,$sx+20,$sy+14)
+  # ふきだし
+  $msg = switch ($mode) { 'idle' { 'zzz…（フォルダを追加して検査開始！）' } 'done' { '終わりました！ 結果を確認してね' } default { $phrases[[int][Math]::Floor($t/70) % $phrases.Count] } }
+  $bx = [Math]::Max(4,[Math]::Min($x+50,$w-260)); $by2 = 4
+  $sz = $g.MeasureString($msg,$fBubble)
+  $g.FillRectangle($bWhite,$bx,$by2,$sz.Width+10,$sz.Height+2); $g.DrawRectangle($pBub,$bx,$by2,$sz.Width+10,$sz.Height+2)
+  $g.DrawString($msg,$fBubble,$bBlack,$bx+5,$by2+1)
+  # 統計
+  if ($A.text) { $st = $g.MeasureString($A.text,$fStat); $g.DrawString($A.text,$fStat,$bBlack,$w-$st.Width-8,$h-$st.Height-18) }
+})
+$animTimer = New-Object System.Windows.Forms.Timer
+$animTimer.Interval = 50
+$animTimer.Add_Tick({
+  $script:A.t++
+  if ($script:A.mode -eq 'run') {
+    $script:A.x += 5
+    if ($script:A.x -gt $animPanel.Width - 60) { $script:A.x = 20 }
+  }
+  $animPanel.Invalidate()
+})
+$animTimer.Start()
+
 $table = New-Object System.Data.DataTable
 foreach ($c in '危険度','スコア','ファイル名','フォルダ','更新日時','サイズKB','検出理由(値は表示しません)','検査') { [void]$table.Columns.Add($c) }
 $table.Columns['スコア'].DataType = [int]
 $table.Columns['サイズKB'].DataType = [int]
 $grid = New-Object System.Windows.Forms.DataGridView
-$grid.Location = '10,198'; $grid.Size = '1065,470'
+$grid.Location = '10,274'; $grid.Size = '1065,395'
 $grid.Anchor = 'Top,Bottom,Left,Right'
 $grid.ReadOnly = $true; $grid.AllowUserToAddRows = $false; $grid.SelectionMode = 'FullRowSelect'
 $grid.AutoSizeColumnsMode = 'None'; $grid.RowHeadersVisible = $false
@@ -382,6 +465,7 @@ $btnStop.Add_Click({ $script:cancel = $true })
 $btnScan.Add_Click({
   if ($list.Items.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('先に調べるフォルダを追加してください。'); return }
   $table.Clear(); $script:cancel = $false
+  $script:A.mode = 'run'; $script:A.x = 20; $script:A.text = ''
   $btnScan.Enabled = $false; $btnStop.Enabled = $true
   $deep = $chkDeep.Checked
   $ocr = $chkOcr.Checked
@@ -396,6 +480,7 @@ $btnScan.Add_Click({
   $nFiles = 0; $nHit = 0; $nDirs = 0; $nErr = 0
   $stack = New-Object System.Collections.Generic.Stack[string]
   foreach ($r in $list.Items) { $stack.Push([string]$r) }
+  $swUi = [Diagnostics.Stopwatch]::StartNew()
   while ($stack.Count -gt 0 -and -not $script:cancel) {
     $dir = $stack.Pop()
     $dl = ($dir.TrimEnd('\') + '\').ToLower()
@@ -422,7 +507,9 @@ $btnScan.Add_Click({
           $nHit++
           [void]$table.Rows.Add($res.Level,$res.Score,$res.Name,$res.Dir,$res.Modified,$res.SizeKB,$res.Reasons,$res.Checked)
         }
-        if ($nFiles % 25 -eq 0) {
+        if ($swUi.ElapsedMilliseconds -ge 60) {
+          $swUi.Restart()
+          $script:A.text = "フォルダ $nDirs / ファイル $nFiles / 要確認 $nHit"
           $status.Text = "検査中… フォルダ $nDirs 個 / ファイル $nFiles 件 / 要確認 $nHit 件  ($dir)"
           [System.Windows.Forms.Application]::DoEvents()
         }
@@ -431,6 +518,8 @@ $btnScan.Add_Click({
     [System.Windows.Forms.Application]::DoEvents()
   }
   $table.DefaultView.Sort = 'スコア DESC'
+  if ($script:cancel) { $script:A.mode = 'idle' } else { $script:A.mode = 'done'; $script:A.x = [Math]::Max(40,($animPanel.Width/2)-17) }
+  $script:A.text = "フォルダ $nDirs / ファイル $nFiles / 要確認 $nHit"
   $msg = if ($script:cancel) { '中止' } else { '完了' }
   $status.Text = "$msg：フォルダ $nDirs 個 / ファイル $nFiles 件確認 / 要確認 $nHit 件 / 読めなかったフォルダ $nErr 個"
   $btnScan.Enabled = $true; $btnStop.Enabled = $false

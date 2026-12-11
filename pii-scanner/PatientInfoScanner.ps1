@@ -168,23 +168,29 @@ function Find-Ffmpeg {
   if ($c) { return $c.Source }
   return $null
 }
+function Run-Ffmpeg([string]$ff,[string]$path,[string]$tmp,[string]$vf,[int]$max) {
+  Get-ChildItem -LiteralPath $tmp -Filter *.png -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  $a = "-nostdin -hide_banner -loglevel error -y -i `"$path`" -vf $vf -frames:v $max `"$tmp\f%03d.png`""
+  $p = Start-Process -FilePath $ff -ArgumentList $a -PassThru -WindowStyle Hidden -RedirectStandardError "$tmp\err.txt"
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while (-not $p.HasExited) {
+    [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
+    if ($script:cancel -or $sw.Elapsed.TotalSeconds -gt 180) { try { $p.Kill() } catch {}; break }
+  }
+  $ef = Join-Path $tmp 'err.txt'
+  if (Test-Path -LiteralPath $ef) { try { $script:lastErr = ((Get-Content -LiteralPath $ef -TotalCount 2) -join ' ').Trim() } catch {} }
+  return @(Get-ChildItem -LiteralPath $tmp -Filter *.png | Sort-Object Name)
+}
 function Ocr-Video([string]$path,[string]$ff) {
-  # 10秒ごとに最大30フレームを一時フォルダへ書き出してOCR。終わったら必ず削除
+  # 10秒ごとに最大30フレーム。10秒未満の短い動画は1秒ごと最大5フレーム。一時フォルダは終わったら必ず削除
   $tmp = Join-Path $env:TEMP ('piiscan_' + [guid]::NewGuid().ToString('N'))
   [void](New-Item -ItemType Directory -Path $tmp)
   $sb = New-Object System.Text.StringBuilder
+  $script:lastErr = ''
   try {
-    $a = "-hide_banner -loglevel error -i `"$path`" -vf fps=1/10,scale=1280:-2 -frames:v 30 `"$tmp\f%03d.png`""
-    $p = Start-Process -FilePath $ff -ArgumentList $a -PassThru -WindowStyle Hidden -RedirectStandardError "$tmp\err.txt"
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (-not $p.HasExited) {
-      [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
-      if ($script:cancel -or $sw.Elapsed.TotalSeconds -gt 180) { try { $p.Kill() } catch {}; break }
-    }
-    $frames = @(Get-ChildItem -LiteralPath $tmp -Filter *.png | Sort-Object Name)
-    $script:lastFrames = $frames.Count; $script:lastErr = ''
-    $ef = Join-Path $tmp 'err.txt'
-    if (Test-Path -LiteralPath $ef) { try { $script:lastErr = ((Get-Content -LiteralPath $ef -TotalCount 2) -join ' ').Trim() } catch {} }
+    $frames = Run-Ffmpeg $ff $path $tmp 'fps=1/10,scale=1280:-2' 30
+    if ($frames.Count -eq 0 -and -not $script:cancel) { $frames = Run-Ffmpeg $ff $path $tmp 'fps=1,scale=1280:-2' 5 }
+    $script:lastFrames = $frames.Count
     foreach ($f in $frames) {
       if ($script:cancel) { break }
       [void]$sb.Append((Ocr-ImageFile $f.FullName)); [void]$sb.Append("`n")

@@ -228,6 +228,7 @@ function Get-DicomFlags([string]$path) {
 function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
   $fi = New-Object System.IO.FileInfo($path)
   $ext = $fi.Extension.TrimStart('.').ToLower()
+  if ($ext -eq 'pdf') { return $null }   # PDFは検査対象外
   $score = 0; $reasons = New-Object System.Collections.ArrayList; $checked = '名前のみ'
   $lower = $fi.Name.ToLower()
   foreach ($w in $NameWords) { if ($lower.Contains($w.ToLower())) { $score += 2; [void]$reasons.Add("ファイル名に「$w」"); break } }

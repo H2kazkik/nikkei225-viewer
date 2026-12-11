@@ -74,7 +74,158 @@ function Analyze-Text([string]$text) {
   }
   return @{ score=$score; hits=$hits }
 }
-function Inspect-File([string]$path,[bool]$deep) {
+# ---------------- 画像/PDF/動画（Windows標準OCR・オフライン） ----------------
+$ImgExt   = 'jpg','jpeg','png','bmp','gif','tif','tiff'
+$VideoExt = 'mp4','mov','avi','wmv','mkv','m4v'
+$script:ocrEngine = $null; $script:ocrInit = $false; $script:ocrJa = $false; $script:asTaskG = $null
+$script:cancel = $false
+function Init-Ocr {
+  if ($script:ocrInit) { return ($null -ne $script:ocrEngine) }
+  $script:ocrInit = $true
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    [void][Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+    [void][Windows.Storage.FileAccessMode,Windows.Storage,ContentType=WindowsRuntime]
+    [void][Windows.Storage.Streams.IRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
+    [void][Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
+    [void][Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    [void][Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    [void][Windows.Graphics.Imaging.BitmapTransform,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    [void][Windows.Graphics.Imaging.ExifOrientationMode,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    [void][Windows.Graphics.Imaging.ColorManagementMode,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+    [void][Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]
+    [void][Windows.Media.Ocr.OcrResult,Windows.Media.Ocr,ContentType=WindowsRuntime]
+    [void][Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime]
+    [void][Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime]
+    [void][Windows.Data.Pdf.PdfPageRenderOptions,Windows.Data.Pdf,ContentType=WindowsRuntime]
+    $script:asTaskG = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+    $lang = New-Object Windows.Globalization.Language('ja')
+    if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {
+      $script:ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang); $script:ocrJa = $true
+    } else {
+      $script:ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    }
+  } catch { $script:ocrEngine = $null }
+  return ($null -ne $script:ocrEngine)
+}
+function Wait-Task($t) {
+  while (-not $t.IsCompleted) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 }
+  if ($t.IsFaulted) { throw $t.Exception }
+}
+function Await($op,[Type]$type) {
+  $t = $script:asTaskG.MakeGenericMethod($type).Invoke($null,@($op)); Wait-Task $t; return $t.Result
+}
+function AwaitAction($op) { $t = [System.WindowsRuntimeSystemExtensions]::AsTask($op); Wait-Task $t }
+function Normalize-Ocr([string]$t) {
+  # 日本語OCRは文字間に空白を入れるので、非ASCII同士の間の空白を除去
+  return [regex]::Replace($t,'(?<=[^\x00-\x7F])\s+(?=[^\x00-\x7F])','')
+}
+function Ocr-Stream($stream) {
+  $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $max = [double][Windows.Media.Ocr.OcrEngine]::MaxImageDimension
+  $w = [double]$dec.PixelWidth; $h = [double]$dec.PixelHeight
+  if ($w -gt $max -or $h -gt $max) {
+    $s = ($max - 16) / [Math]::Max($w,$h)
+    $tr = New-Object Windows.Graphics.Imaging.BitmapTransform
+    $tr.ScaledWidth = [uint32]($w*$s); $tr.ScaledHeight = [uint32]($h*$s)
+    $bmp = Await ($dec.GetSoftwareBitmapAsync($dec.BitmapPixelFormat,$dec.BitmapAlphaMode,$tr,[Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,[Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  } else {
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  }
+  try { $r = Await ($script:ocrEngine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]) } finally { $bmp.Dispose() }
+  return (Normalize-Ocr $r.Text)
+}
+function Get-WinFile([string]$path) { return (Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])) }
+function Ocr-ImageFile([string]$path) {
+  $file = Get-WinFile $path
+  $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+  try { return (Ocr-Stream $stream) } finally { $stream.Dispose() }
+}
+function Ocr-Pdf([string]$path) {
+  $file = Get-WinFile $path
+  $doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+  $sb = New-Object System.Text.StringBuilder
+  $n = [Math]::Min([int]$doc.PageCount,5)
+  for ($i=0; $i -lt $n; $i++) {
+    if ($script:cancel) { break }
+    $page = $doc.GetPage($i)
+    $ms = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    try {
+      $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+      $opt.DestinationWidth = [uint32]1800
+      AwaitAction ($page.RenderToStreamAsync($ms,$opt))
+      $ms.Seek(0)
+      [void]$sb.Append((Ocr-Stream $ms)); [void]$sb.Append("`n")
+    } finally { $ms.Dispose(); $page.Dispose() }
+  }
+  return $sb.ToString()
+}
+function Find-Ffmpeg {
+  $p = Join-Path $PSScriptRoot 'ffmpeg.exe'
+  if (Test-Path -LiteralPath $p) { return $p }
+  $c = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
+  if ($c) { return $c.Source }
+  return $null
+}
+function Ocr-Video([string]$path,[string]$ff) {
+  # 10秒ごとに最大30フレームを一時フォルダへ書き出してOCR。終わったら必ず削除
+  $tmp = Join-Path $env:TEMP ('piiscan_' + [guid]::NewGuid().ToString('N'))
+  [void](New-Item -ItemType Directory -Path $tmp)
+  $sb = New-Object System.Text.StringBuilder
+  try {
+    $a = "-hide_banner -loglevel error -i `"$path`" -vf fps=1/10,scale=1280:-2 -frames:v 30 `"$tmp\f%03d.png`""
+    $p = Start-Process -FilePath $ff -ArgumentList $a -PassThru -WindowStyle Hidden
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $p.HasExited) {
+      [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
+      if ($script:cancel -or $sw.Elapsed.TotalSeconds -gt 180) { try { $p.Kill() } catch {}; break }
+    }
+    foreach ($f in (Get-ChildItem -LiteralPath $tmp -Filter *.png | Sort-Object Name)) {
+      if ($script:cancel) { break }
+      [void]$sb.Append((Ocr-ImageFile $f.FullName)); [void]$sb.Append("`n")
+    }
+  } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  return $sb.ToString()
+}
+function Get-ExifFlags([string]$path) {
+  $flags = @()
+  $fs = New-Object System.IO.FileStream($path,'Open','Read','ReadWrite')
+  try {
+    $img = [System.Drawing.Image]::FromStream($fs,$false,$false)
+    try {
+      foreach ($id in $img.PropertyIdList) {
+        if ($id -in 0x010E,0x9286,0x9C9C,0x9C9B,0x9C9F) { if ($img.GetPropertyItem($id).Len -gt 8) { $flags += 'EXIFにコメント/題名あり' } }
+        elseif ($id -in 0x013B,0x9C9D) { if ($img.GetPropertyItem($id).Len -gt 2) { $flags += 'EXIFに作者名あり' } }
+        elseif ($id -eq 0x8825) { $flags += 'GPS位置情報あり' }
+      }
+    } finally { $img.Dispose() }
+  } finally { $fs.Dispose() }
+  return ($flags | Select-Object -Unique)
+}
+function Get-DicomFlags([string]$path) {
+  $flags = @()
+  $fs = New-Object System.IO.FileStream($path,'Open','Read','ReadWrite')
+  try { $n = [int][Math]::Min($fs.Length,65536); $b = New-Object byte[] $n; [void]$fs.Read($b,0,$n) } finally { $fs.Dispose() }
+  if ($b.Length -lt 140 -or [System.Text.Encoding]::ASCII.GetString($b,128,4) -ne 'DICM') { return @('DICOM(ヘッダ解析不可)') }
+  $pos = 132
+  while ($pos + 8 -le $b.Length) {
+    $g = [BitConverter]::ToUInt16($b,$pos); $e = [BitConverter]::ToUInt16($b,$pos+2)
+    if ($g -gt 0x10) { break }
+    $vr = [System.Text.Encoding]::ASCII.GetString($b,$pos+4,2)
+    if ($vr -cmatch '^[A-Z]{2}$') {
+      if ($vr -in 'OB','OW','OF','SQ','UT','UN') { $len = [BitConverter]::ToUInt32($b,$pos+8); $hdr = 12 } else { $len = [BitConverter]::ToUInt16($b,$pos+6); $hdr = 8 }
+    } else { $len = [BitConverter]::ToUInt32($b,$pos+4); $hdr = 8 }
+    if ($len -eq [uint32]::MaxValue -or ($pos + $hdr + [int64]$len) -gt $b.Length) { break }
+    if ($g -eq 0x10 -and $e -in 0x10,0x20,0x30) {
+      $v = [System.Text.Encoding]::ASCII.GetString($b,$pos+$hdr,[int]$len).Trim(" `0")
+      if ($v -ne '') { $flags += (@{16='DICOMタグに患者名あり';32='DICOMタグに患者IDあり';48='DICOMタグに生年月日あり'}[[int]$e]) }
+    }
+    $pos += $hdr + [int]$len
+  }
+  return $flags
+}
+
+function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
   $fi = New-Object System.IO.FileInfo($path)
   $ext = $fi.Extension.TrimStart('.').ToLower()
   $score = 0; $reasons = New-Object System.Collections.ArrayList; $checked = '名前のみ'
@@ -92,6 +243,31 @@ function Inspect-File([string]$path,[bool]$deep) {
   $attr = [int]$fi.Attributes
   $cloudOnly = (($attr -band 0x400000) -ne 0) -or (($attr -band 0x40000) -ne 0) -or (($attr -band 0x1000) -ne 0)
   if ($cloudOnly) { $checked = 'クラウド上のみ(未検査)' }
+  elseif ($ext -eq 'dcm') {
+    try { foreach ($f in (Get-DicomFlags $path)) { $score += 2; [void]$reasons.Add($f) }; $checked = 'ヘッダ検査' } catch { $checked = '読取不可' }
+  }
+  elseif ($ocr -and ($ImgExt -contains $ext -or $ext -eq 'pdf' -or $VideoExt -contains $ext)) {
+    $text = $null
+    try {
+      if ($ImgExt -contains $ext) {
+        if ($ext -in 'jpg','jpeg','tif','tiff') { foreach ($f in (Get-ExifFlags $path)) { $score += 1; [void]$reasons.Add($f) } }
+        if ($fi.Length -lt 30KB) { $checked = '小さい画像(OCR省略)' }
+        elseif ($fi.Length -gt 60MB) { $checked = '大きすぎ(OCR省略)' }
+        else { $text = Ocr-ImageFile $path; $checked = 'OCR検査(顔写真は判定不可)' }
+      }
+      elseif ($ext -eq 'pdf') { $text = Ocr-Pdf $path; $checked = 'OCR検査(先頭5頁)' }
+      else {
+        $ff = Find-Ffmpeg
+        if (-not $ff) { $checked = '動画:ffmpegなし(未検査)' }
+        else { $text = Ocr-Video $path $ff; $checked = 'OCR検査(10秒毎30枚まで)' }
+      }
+    } catch { $checked = 'OCR失敗' }
+    if ($text) {
+      $a = Analyze-Text $text
+      $score += $a.score
+      foreach ($h in $a.hits) { [void]$reasons.Add($h + '(OCR)') }
+    }
+  }
   elseif ($deep -and $fi.Length -gt 0) {
     $text = $null
     try {
@@ -145,6 +321,11 @@ $chkDeep.Text = 'ファイルの中身も検査する（遅いが精度が高い
 $chkDeep.Location = '10,128'; $chkDeep.AutoSize = $true
 $form.Controls.Add($chkDeep)
 
+$chkOcr = New-Object System.Windows.Forms.CheckBox
+$chkOcr.Text = '画像・PDF・動画の文字をOCRで読む（かなり遅い／Windows標準OCR・通信なし）'; $chkOcr.Checked = $true
+$chkOcr.Location = '420,128'; $chkOcr.AutoSize = $true
+$form.Controls.Add($chkOcr)
+
 $btnScan = New-Btn '② 検査開始' 10 154 150 34
 $btnStop = New-Btn '中止' 170 154 80 34; $btnStop.Enabled = $false
 $btnCsv  = New-Btn '③ 結果をCSV保存…' 260 154 160 34
@@ -177,7 +358,6 @@ $grid.Add_CellFormatting({
   }
 })
 
-$script:cancel = $false
 function Add-Dir([string]$p) { if ($p -and -not $list.Items.Contains($p)) { [void]$list.Items.Add($p) } }
 
 $btnAdd.Add_Click({
@@ -200,6 +380,15 @@ $btnScan.Add_Click({
   $table.Clear(); $script:cancel = $false
   $btnScan.Enabled = $false; $btnStop.Enabled = $true
   $deep = $chkDeep.Checked
+  $ocr = $chkOcr.Checked
+  if ($ocr) {
+    if (-not (Init-Ocr)) {
+      [void][System.Windows.Forms.MessageBox]::Show("OCRを初期化できませんでした。画像・PDF・動画の文字検査は行いません。`n（Windows 10/11が必要です）"); $ocr = $false
+    } elseif (-not $script:ocrJa) {
+      [void][System.Windows.Forms.MessageBox]::Show("日本語OCRが入っていません。英数字のみ読み取れます。`n日本語も読むには「設定 → 時刻と言語 → 言語と地域 → 日本語」を追加してください（オプション機能のOCRも有効に）。")
+    }
+    if ($ocr -and -not (Find-Ffmpeg)) { $status.Text = '※動画の検査にはffmpeg.exeをこのフォルダに置く必要があります（なければ動画は未検査）' }
+  }
   $nFiles = 0; $nHit = 0
   $stack = New-Object System.Collections.Generic.Stack[string]
   foreach ($r in $list.Items) { $stack.Push([string]$r) }
@@ -216,7 +405,7 @@ $btnScan.Add_Click({
       foreach ($f in [System.IO.Directory]::EnumerateFiles($dir)) {
         if ($script:cancel) { break }
         $nFiles++
-        try { $res = Inspect-File $f $deep } catch { $res = $null }
+        try { $res = Inspect-File $f $deep $ocr } catch { $res = $null }
         if ($res) {
           $nHit++
           [void]$table.Rows.Add($res.Level,$res.Score,$res.Name,$res.Dir,$res.Modified,$res.SizeKB,$res.Reasons,$res.Checked)

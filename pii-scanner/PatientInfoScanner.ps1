@@ -285,6 +285,10 @@ function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
       foreach ($h in $a.hits) { [void]$reasons.Add($h) }
     }
   }
+  # 検査できなかったファイルを黙って見逃さない（動画/PDF/OCR失敗など）
+  if ($score -le 0 -and ($checked -like '動画:*' -or $checked -in 'OCR失敗','読取不可','大きすぎ(OCR省略)') -or ($score -le 0 -and $ocr -and ($ext -eq 'pdf' -or $VideoExt -contains $ext) -and $checked -notlike 'OCR検査*')) {
+    $score = 1; [void]$reasons.Add('内容を検査できていません(手作業で確認)')
+  }
   if ($score -le 0) { return $null }
   $lv = if ($score -ge 6) { '高' } elseif ($score -ge 3) { '中' } else { '低' }
   return [pscustomobject]@{ Level=$lv; Score=$score; Name=$fi.Name; Dir=$fi.DirectoryName; Modified=$fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm'); SizeKB=[int]($fi.Length/1KB); Reasons=($reasons -join ' / '); Checked=$checked }
@@ -347,7 +351,7 @@ $grid.AutoSizeColumnsMode = 'None'; $grid.RowHeadersVisible = $false
 $grid.DataSource = $table
 $form.Controls.Add($grid)
 $widths = 60,55,220,300,120,70,380,110
-for ($i=0;$i -lt $widths.Count;$i++) { $grid.Columns[$i].Width = $widths[$i] }
+$form.Add_Shown({ for ($i=0;$i -lt $widths.Count -and $i -lt $grid.Columns.Count;$i++) { $grid.Columns[$i].Width = $widths[$i] } })
 
 $grid.Add_CellFormatting({
   param($s,$e)

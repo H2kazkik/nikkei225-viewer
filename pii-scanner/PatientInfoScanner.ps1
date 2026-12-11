@@ -79,6 +79,7 @@ $ImgExt   = 'jpg','jpeg','png','bmp','gif','tif','tiff'
 $VideoExt = 'mp4','mov','avi','wmv','mkv','m4v'
 $script:ocrEngine = $null; $script:ocrInit = $false; $script:ocrJa = $false; $script:asTaskG = $null
 $script:cancel = $false
+$script:lastFrames = 0; $script:lastErr = ''; $script:Diag = $false; $script:Stat = @{}
 function Init-Ocr {
   if ($script:ocrInit) { return ($null -ne $script:ocrEngine) }
   $script:ocrInit = $true
@@ -174,13 +175,17 @@ function Ocr-Video([string]$path,[string]$ff) {
   $sb = New-Object System.Text.StringBuilder
   try {
     $a = "-hide_banner -loglevel error -i `"$path`" -vf fps=1/10,scale=1280:-2 -frames:v 30 `"$tmp\f%03d.png`""
-    $p = Start-Process -FilePath $ff -ArgumentList $a -PassThru -WindowStyle Hidden
+    $p = Start-Process -FilePath $ff -ArgumentList $a -PassThru -WindowStyle Hidden -RedirectStandardError "$tmp\err.txt"
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while (-not $p.HasExited) {
       [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
       if ($script:cancel -or $sw.Elapsed.TotalSeconds -gt 180) { try { $p.Kill() } catch {}; break }
     }
-    foreach ($f in (Get-ChildItem -LiteralPath $tmp -Filter *.png | Sort-Object Name)) {
+    $frames = @(Get-ChildItem -LiteralPath $tmp -Filter *.png | Sort-Object Name)
+    $script:lastFrames = $frames.Count; $script:lastErr = ''
+    $ef = Join-Path $tmp 'err.txt'
+    if (Test-Path -LiteralPath $ef) { try { $script:lastErr = ((Get-Content -LiteralPath $ef -TotalCount 2) -join ' ').Trim() } catch {} }
+    foreach ($f in $frames) {
       if ($script:cancel) { break }
       [void]$sb.Append((Ocr-ImageFile $f.FullName)); [void]$sb.Append("`n")
     }
@@ -226,6 +231,7 @@ function Get-DicomFlags([string]$path) {
 }
 
 function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
+  $ocrChars = 0
   $fi = New-Object System.IO.FileInfo($path)
   $ext = $fi.Extension.TrimStart('.').ToLower()
   if ($ext -eq 'pdf') { return $null }   # PDFは検査対象外
@@ -260,7 +266,10 @@ function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
       else {
         $ff = Find-Ffmpeg
         if (-not $ff) { $checked = '動画:ffmpegなし(未検査)' }
-        else { $text = Ocr-Video $path $ff; $checked = 'OCR検査(10秒毎30枚まで)' }
+        else {
+          $text = Ocr-Video $path $ff; $checked = 'OCR検査(10秒毎30枚まで)'
+          if ($script:lastFrames -eq 0) { $checked = 'フレーム取得失敗'; [void]$reasons.Add('ffmpeg: ' + $script:lastErr) }
+        }
       }
     } catch { $checked = 'OCR失敗' }
     if ($text) {
@@ -280,15 +289,25 @@ function Inspect-File([string]$path,[bool]$deep,[bool]$ocr) {
         $checked = '簡易検査'
       }
     } catch { $checked = '読取不可' }
+    $ocrChars = 0; if ($text) { $ocrChars = $text.Length }
     if ($text) {
       $a = Analyze-Text $text
       $score += $a.score
       foreach ($h in $a.hits) { [void]$reasons.Add($h) }
     }
+    if ($VideoExt -contains $ext -or $ImgExt -contains $ext) {
+      $kind = if ($VideoExt -contains $ext) { '動画' } else { '画像' }
+      $k = "$kind / $checked"; if ($script:Stat.ContainsKey($k)) { $script:Stat[$k]++ } else { $script:Stat[$k] = 1 }
+    }
   }
   # 検査できなかったファイルを黙って見逃さない（動画/PDF/OCR失敗など）
-  if ($score -le 0 -and ($checked -like '動画:*' -or $checked -in 'OCR失敗','読取不可','大きすぎ(OCR省略)') -or ($score -le 0 -and $ocr -and ($ext -eq 'pdf' -or $VideoExt -contains $ext) -and $checked -notlike 'OCR検査*')) {
+  if ($score -le 0 -and ($checked -like '動画:*' -or $checked -like 'フレーム取得失敗*' -or ($checked -like 'クラウド上のみ*' -and $VideoExt -contains $ext) -or $checked -in 'OCR失敗','読取不可','大きすぎ(OCR省略)') -or ($score -le 0 -and $ocr -and ($ext -eq 'pdf' -or $VideoExt -contains $ext) -and $checked -notlike 'OCR検査*')) {
     $score = 1; [void]$reasons.Add('内容を検査できていません(手作業で確認)')
+  }
+  if ($score -le 0 -and $script:Diag -and $ocr -and ($VideoExt -contains $ext -or $ImgExt -contains $ext)) {
+    [void]$reasons.Add("検出なし（OCRで読めた文字数 $ocrChars）")
+    if ($VideoExt -contains $ext) { [void]$reasons.Add("取得フレーム $($script:lastFrames)枚") }
+    return [pscustomobject]@{ Level='情報'; Score=0; Name=$fi.Name; Dir=$fi.DirectoryName; Modified=$fi.LastWriteTime.ToString('yyyy-MM-dd HH:mm'); SizeKB=[int]($fi.Length/1KB); Reasons=($reasons -join ' / '); Checked=$checked }
   }
   if ($score -le 0) { return $null }
   $lv = if ($score -ge 6) { '高' } elseif ($score -ge 3) { '中' } else { '低' }
@@ -327,7 +346,7 @@ $chkDeep.Location = '10,128'; $chkDeep.AutoSize = $true
 $form.Controls.Add($chkDeep)
 
 $chkOcr = New-Object System.Windows.Forms.CheckBox
-$chkOcr.Text = '画像・PDF・動画の文字をOCRで読む（かなり遅い／Windows標準OCR・通信なし）'; $chkOcr.Checked = $true
+$chkOcr.Text = '画像・動画の文字をOCRで読む（遅い）'; $chkOcr.Checked = $true
 $chkOcr.Location = '420,128'; $chkOcr.AutoSize = $true
 $form.Controls.Add($chkOcr)
 
@@ -339,6 +358,16 @@ $btnOpen = New-Btn '選択行の場所を開く' 430 154 160 34
 $status = New-Object System.Windows.Forms.Label
 $status.Location = '600,162'; $status.Size = '480,22'; $status.Text = '待機中'
 $form.Controls.Add($status)
+$lblPath = New-Object System.Windows.Forms.Label
+$lblPath.Location = '10,272'; $lblPath.Size = '1065,22'; $lblPath.Anchor = 'Top,Left,Right'
+$lblPath.AutoEllipsis = $true; $lblPath.Text = ''
+$form.Controls.Add($lblPath)
+function Short-Path([string]$p,[int]$max=110) { if ($p.Length -le $max) { return $p }; return $p.Substring(0,30) + ' … ' + $p.Substring($p.Length-($max-34)) }
+
+$chkDiag = New-Object System.Windows.Forms.CheckBox
+$chkDiag.Text = '確認用:動画・画像も全件表示'; $chkDiag.Checked = $false
+$chkDiag.Location = '740,128'; $chkDiag.AutoSize = $true
+$form.Controls.Add($chkDiag)
 
 
 # ---------------- 働くキャラクター（進捗アニメ） ----------------
@@ -428,7 +457,7 @@ foreach ($c in '危険度','スコア','ファイル名','フォルダ','更新�
 $table.Columns['スコア'].DataType = [int]
 $table.Columns['サイズKB'].DataType = [int]
 $grid = New-Object System.Windows.Forms.DataGridView
-$grid.Location = '10,274'; $grid.Size = '1065,395'
+$grid.Location = '10,298'; $grid.Size = '1065,371'
 $grid.Anchor = 'Top,Bottom,Left,Right'
 $grid.ReadOnly = $true; $grid.AllowUserToAddRows = $false; $grid.SelectionMode = 'FullRowSelect'
 $grid.AutoSizeColumnsMode = 'None'; $grid.RowHeadersVisible = $false
@@ -454,6 +483,52 @@ $btnAdd.Add_Click({
   $d.RootFolder = 'MyComputer'; $d.ShowNewFolderButton = $false
   if ($d.ShowDialog() -eq 'OK') { Add-Dir $d.SelectedPath }
 })
+$btnOne = New-Btn 'OneDriveを追加' 940 96 140 28
+$btnFav = New-Btn 'よく使う ▼' 780 96 150 28
+$favFile = Join-Path $env:APPDATA 'PatientInfoScanner\favorites.txt'
+function Load-Favs { if (Test-Path -LiteralPath $favFile) { return @(Get-Content -LiteralPath $favFile -Encoding UTF8 | Where-Object { $_.Trim() }) } else { return @() } }
+function Save-Favs($arr) {
+  [void](New-Item -ItemType Directory -Force -Path (Split-Path $favFile))
+  Set-Content -LiteralPath $favFile -Value @($arr) -Encoding UTF8
+}
+function Get-OneDrivePaths {
+  $r = @()
+  foreach ($n in 'OneDrive','OneDriveConsumer','OneDriveCommercial') {
+    $v = [Environment]::GetEnvironmentVariable($n)
+    if ($v -and (Test-Path -LiteralPath $v) -and ($r -notcontains $v)) { $r += $v }
+  }
+  return $r
+}
+$btnOne.Add_Click({
+  $o = @(Get-OneDrivePaths)
+  if ($o.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('OneDriveのフォルダが見つかりません。「フォルダを追加…」から選んでください。'); return }
+  foreach ($x in $o) { Add-Dir $x }
+})
+$cms = New-Object System.Windows.Forms.ContextMenuStrip
+$btnFav.Add_Click({
+  $cms.Items.Clear()
+  $favs = @(Load-Favs)
+  if ($favs.Count -eq 0) { $i = $cms.Items.Add('（登録なし）'); $i.Enabled = $false }
+  foreach ($f in $favs) {
+    $i = $cms.Items.Add($f); $i.Tag = $f
+    $i.Add_Click({ param($s,$e) Add-Dir ([string]$s.Tag) })
+  }
+  [void]$cms.Items.Add('-')
+  $i = $cms.Items.Add('今の一覧を「よく使う」に登録（上書き）')
+  $i.Add_Click({ Save-Favs @($list.Items | ForEach-Object { [string]$_ }) })
+  $i = $cms.Items.Add('選んでいるフォルダを「よく使う」に追加')
+  $i.Add_Click({ if ($list.SelectedIndex -ge 0) { $cur = @(Load-Favs); $sel = [string]$list.SelectedItem; if ($cur -notcontains $sel) { Save-Favs ($cur + $sel) } } })
+  $rm = $cms.Items.Add('登録を解除')
+  foreach ($f in $favs) {
+    $c = $rm.DropDownItems.Add($f); $c.Tag = $f
+    $c.Add_Click({ param($s,$e) $t = [string]$s.Tag; Save-Favs (@(Load-Favs) | Where-Object { $_ -ne $t }) })
+  }
+  $cms.Show($btnFav,0,$btnFav.Height)
+})
+# 起動時：登録フォルダを自動で一覧に入れる（初回はOneDriveを自動登録）
+if (-not (Test-Path -LiteralPath $favFile)) { try { Save-Favs @(Get-OneDrivePaths) } catch { } }
+foreach ($f in @(Load-Favs)) { Add-Dir $f }
+
 $btnUser.Add_Click({
   foreach ($sp in 'Desktop','MyDocuments','MyPictures') { Add-Dir ([Environment]::GetFolderPath($sp)) }
   Add-Dir (Join-Path $env:USERPROFILE 'Downloads')
@@ -467,6 +542,7 @@ $btnScan.Add_Click({
   if ($list.Items.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('先に調べるフォルダを追加してください。'); return }
   $table.Clear(); $script:cancel = $false
   $script:A.mode = 'run'; $script:A.x = 20; $script:A.text = ''
+  $script:Stat = @{}; $script:Diag = $chkDiag.Checked
   $btnScan.Enabled = $false; $btnStop.Enabled = $true
   $deep = $chkDeep.Checked
   $ocr = $chkOcr.Checked
@@ -476,7 +552,7 @@ $btnScan.Add_Click({
     } elseif (-not $script:ocrJa) {
       [void][System.Windows.Forms.MessageBox]::Show("日本語OCRが入っていません。英数字のみ読み取れます。`n日本語も読むには「設定 → 時刻と言語 → 言語と地域 → 日本語」を追加してください（オプション機能のOCRも有効に）。")
     }
-    if ($ocr -and -not (Find-Ffmpeg)) { $status.Text = '※動画の検査にはffmpeg.exeをこのフォルダに置く必要があります（なければ動画は未検査）' }
+    if ($ocr -and -not (Find-Ffmpeg)) { $lblPath.Text = '※ffmpegが見つかりません。動画は検査されません（ffmpeg.exeをこのフォルダに置いてください）' }
   }
   $nFiles = 0; $nHit = 0; $nDirs = 0; $nErr = 0
   $stack = New-Object System.Collections.Generic.Stack[string]
@@ -503,6 +579,7 @@ $btnScan.Add_Click({
       foreach ($f in [System.IO.Directory]::EnumerateFiles($dir)) {
         if ($script:cancel) { break }
         $nFiles++
+        $lblPath.Text = '確認中: ' + (Short-Path $f)
         try { $res = Inspect-File $f $deep $ocr } catch { $res = $null }
         if ($res) {
           $nHit++
@@ -511,7 +588,7 @@ $btnScan.Add_Click({
         if ($swUi.ElapsedMilliseconds -ge 60) {
           $swUi.Restart()
           $script:A.text = "フォルダ $nDirs / ファイル $nFiles / 要確認 $nHit"
-          $status.Text = "検査中… フォルダ $nDirs 個 / ファイル $nFiles 件 / 要確認 $nHit 件  ($dir)"
+          $status.Text = "検査中… $nDirs フォルダ / $nFiles ファイル / 要確認 $nHit"
           [System.Windows.Forms.Application]::DoEvents()
         }
       }
@@ -522,7 +599,12 @@ $btnScan.Add_Click({
   if ($script:cancel) { $script:A.mode = 'idle' } else { $script:A.mode = 'done'; $script:A.x = [Math]::Max(40,($animPanel.Width/2)-17) }
   $script:A.text = "フォルダ $nDirs / ファイル $nFiles / 要確認 $nHit"
   $msg = if ($script:cancel) { '中止' } else { '完了' }
-  $status.Text = "$msg：フォルダ $nDirs 個 / ファイル $nFiles 件確認 / 要確認 $nHit 件 / 読めなかったフォルダ $nErr 個"
+  $status.Text = $msg
+  $lblPath.Text = "$msg：フォルダ $nDirs 個 / ファイル $nFiles 件確認 / 要確認 $nHit 件 / 読めなかったフォルダ $nErr 個"
+  if ($ocr -and $script:Stat.Count -gt 0) {
+    $lines = ($script:Stat.GetEnumerator() | Sort-Object Name | ForEach-Object { "{0} : {1} 件" -f $_.Name,$_.Value }) -join "`n"
+    [void][System.Windows.Forms.MessageBox]::Show("画像・動画の検査結果の内訳`n`n$lines")
+  }
   $btnScan.Enabled = $true; $btnStop.Enabled = $false
 })
 
